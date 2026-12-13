@@ -21,22 +21,29 @@ namespace FullTimeAPI.Services
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         }
 
-        public async Task<List<Fixture>> GetFixturesByDivision(string divisionId, string specificTeamName = "")
-        {
-            if (string.IsNullOrWhiteSpace(divisionId))
-                throw new ArgumentException("division ID cannot be empty", nameof(divisionId));
+        public Task<List<Fixture>> GetFixturesByDivision(string divisionId, string specificTeamName = "") =>
+            GetFixtures(new FullTimeQuery { DivisionId = divisionId }, specificTeamName);
 
-            string cacheKey = $"Fixtures-{divisionId}-{specificTeamName}";
+        public Task<List<Fixture>> GetFixturesByDivision(string divisionId, string selectedSeason, string specificTeamName = "") =>
+            GetFixtures(new FullTimeQuery { DivisionId = divisionId, Season = selectedSeason }, specificTeamName);
+
+        public async Task<List<Fixture>> GetFixtures(FullTimeQuery query, string specificTeamName = "")
+        {
+            if (string.IsNullOrWhiteSpace(query?.DivisionId))
+                throw new ArgumentException("division ID cannot be empty", nameof(query));
+
+            specificTeamName ??= string.Empty;
+            string cacheKey = query.CacheKey("Fixtures", specificTeamName);
 
             if (_memoryCache.TryGetValue(cacheKey, out List<Fixture> cachedList) && cachedList?.Any() == true)
             {
-                _logger.LogInformation("Retrieved fixtures from cache for division {LeagueId}", divisionId);
+                _logger.LogInformation("Retrieved fixtures from cache for {Query}", query.Describe());
                 return cachedList;
             }
 
             try
             {
-                var fixtures = await FetchAndParseFixtures(divisionId);
+                var fixtures = await FetchAndParseFixtures(query);
                 var filteredFixtures = FilterByTeam(fixtures, specificTeamName);
 
                 if (filteredFixtures.Any())
@@ -46,79 +53,32 @@ namespace FullTimeAPI.Services
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error fetching fixtures for division {LeagueId}", divisionId);
+                _logger.LogError(ex, "Error fetching fixtures for {Query}", query.Describe());
                 throw;
             }
         }
 
-        public async Task<List<Fixture>> GetFixturesByDivision(string divisionId, string selectedSeason, string specificTeamName = "")
+        private async Task<List<Fixture>> FetchAndParseFixtures(FullTimeQuery query)
         {
-            if (string.IsNullOrWhiteSpace(divisionId))
-                throw new ArgumentException("division ID cannot be empty", nameof(divisionId));
-
-            string cacheKey = $"Fixtures-{divisionId}-{selectedSeason}-{specificTeamName}";
-
-            if (_memoryCache.TryGetValue(cacheKey, out List<Fixture> cachedList) && cachedList?.Any() == true)
-            {
-                _logger.LogInformation("Retrieved fixtures from cache for division {LeagueId} and season {Season}", divisionId, selectedSeason);
-                return cachedList;
-            }
-
-            try
-            {
-                var fixtures = await FetchAndParseFixtures(divisionId, selectedSeason);
-                var filteredFixtures = FilterByTeam(fixtures, specificTeamName);
-
-                if (filteredFixtures.Any())
-                    _memoryCache.Set(cacheKey, filteredFixtures, DateTimeOffset.Now.Add(_cacheDuration));
-
-                return filteredFixtures;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error fetching fixtures for division {LeagueId} and season {Season}", divisionId, selectedSeason);
-                throw;
-            }
-        }
-
-        private async Task<List<Fixture>> FetchAndParseFixtures(string divisionId)
-        {
-            var url = $"{BaseUrl}?selectedDivision={Uri.EscapeDataString(divisionId)}&selectedRelatedFixtureOption=1&itemsPerPage={MaxItemsPerPage}";
+            var url = query.BuildUrl(BaseUrl, MaxItemsPerPage);
+            var context = $"fixtures ({query.Describe()})";
             var result = await _pageFetcher.GetHtmlAsync(url);
-            EnsureSuccessOrLog(result, $"fixtures (division {divisionId})");
+            EnsureSuccessOrLog(result, context);
 
-            var content = result.Content;
             var document = new HtmlDocument();
-            document.LoadHtml(content);
+            document.LoadHtml(result.Content);
 
-            var results = document.DocumentNode.SelectNodes("//div[@class='fixtures-table table-scroll']/table/tbody/tr");
-            if (results == null)
+            // contains() rather than an exact class match, so an extra class on the table wrapper
+            // doesn't silently empty the list.
+            var rows = document.DocumentNode.SelectNodes(
+                "//div[contains(@class, 'fixtures-table')]/table/tbody/tr");
+            if (rows == null)
             {
-                LogMissingNode($"fixtures rows (division {divisionId})", result);
+                LogMissingNode($"fixtures rows ({context})", result);
                 return new List<Fixture>();
             }
 
-            return results.Select(ParseFixtureRow).Where(fixture => fixture != null).ToList();
-        }
-
-        private async Task<List<Fixture>> FetchAndParseFixtures(string divisionId, string selectedSeason)
-        {
-            var url = $"{BaseUrl}?selectedDivision={Uri.EscapeDataString(divisionId)}&selectedRelatedFixtureOption=1&itemsPerPage={MaxItemsPerPage}&selectedSeason={Uri.EscapeDataString(selectedSeason)}";
-            var result = await _pageFetcher.GetHtmlAsync(url);
-            EnsureSuccessOrLog(result, $"fixtures (division {divisionId}, season {selectedSeason})");
-
-            var content = result.Content;
-            var document = new HtmlDocument();
-            document.LoadHtml(content);
-
-            var results = document.DocumentNode.SelectNodes("//div[@class='fixtures-table table-scroll']/table/tbody/tr");
-            if (results == null)
-            {
-                LogMissingNode($"fixtures rows (division {divisionId}, season {selectedSeason})", result);
-                return new List<Fixture>();
-            }
-
-            return results.Select(ParseFixtureRow).Where(fixture => fixture != null).ToList();
+            return rows.Select(ParseFixtureRow).Where(fixture => fixture != null).ToList();
         }
 
         // After the fetcher's retry policy has given up, a non-success response (403, 5xx, a
@@ -180,13 +140,16 @@ namespace FullTimeAPI.Services
                 if (locationNode?.ParentNode != null)
                 {
                     var nextTdNode = locationNode.ParentNode.SelectSingleNode("following-sibling::td");
-                    competition = nextTdNode != null
-                        ? Helpers.NormalizeText(nextTdNode.InnerText)
-                        : string.Empty;
+                    competition = Helpers.FullText(nextTdNode);
                 }
+                if (string.IsNullOrEmpty(competition))
+                    competition = Helpers.FullText(item.SelectSingleNode(".//td[contains(@class, 'fg-col')]"));
 
                 // Extract date and time
-                var dateTimeNode = item.SelectSingleNode(".//td[contains(@class, 'left cell-divider') and .//span]");
+                // Prefer the cell whose first span looks like a date, so a Type cell ("Cup", "CC")
+                // that also uses a span is never mistaken for the date; fall back to the old match.
+                var dateTimeNode = item.SelectSingleNode(".//td[contains(@class, 'left cell-divider') and .//span[1][contains(., '/')]]")
+                    ?? item.SelectSingleNode(".//td[contains(@class, 'left cell-divider') and .//span]");
                 string date = string.Empty;
                 string time = string.Empty;
                 if (dateTimeNode != null)
@@ -208,7 +171,8 @@ namespace FullTimeAPI.Services
                     AwayTeam = awayTeam,
                     Location = location,
                     FixtureDateTime = fixtureDateTime,
-                    Competition = competition
+                    Competition = competition,
+                    Type = Helpers.RowType(item, "td")
                 };
             }
             catch (Exception ex)

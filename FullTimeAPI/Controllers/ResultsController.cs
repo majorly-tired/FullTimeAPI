@@ -1,4 +1,5 @@
-﻿using FullTimeAPI.Services.Interfaces;
+﻿using FullTimeAPI.Models;
+using FullTimeAPI.Services.Interfaces;
 using Microsoft.AspNetCore.Mvc;
 
 namespace FullTimeAPI.Controllers
@@ -19,13 +20,27 @@ namespace FullTimeAPI.Controllers
         /// </summary>
         /// <param name="divisionId">The ID of the division to retrieve results for.</param>
         /// <param name="teamName">Optional: The team name (or part of) to filter results (default is an empty string).</param>
+        /// <param name="leagueId">Optional: Full-Time league ID (the "league" URL parameter), e.g. 3326454.</param>
+        /// <param name="season">Optional: Full-Time season ID (selectedSeason), e.g. 503728397.</param>
+        /// <param name="fixtureGroupKey">Optional: Full-Time selectedFixtureGroupKey, e.g. 1_944844817.</param>
         /// <returns>A list of results matching the division/team.</returns>
         /// <response code="200">Returns the list of results</response>
         /// <response code="500">If an error occurs</response>
         [HttpGet("{divisionId}")]
-        public async Task<IActionResult> GetResults(string divisionId, [FromQuery] string teamName = "")
+        public async Task<IActionResult> GetResults(
+            string divisionId,
+            [FromQuery] string teamName = "",
+            [FromQuery] string? leagueId = null,
+            [FromQuery] string? season = null,
+            [FromQuery] string? fixtureGroupKey = null)
         {
-            var results = await _resultsService.GetResultsByLeague(divisionId, teamName);
+            var results = await _resultsService.GetResults(new FullTimeQuery
+            {
+                DivisionId = divisionId,
+                LeagueId = leagueId,
+                Season = season,
+                FixtureGroupKey = fixtureGroupKey
+            }, teamName);
             return Ok(results);
         }
 
@@ -35,13 +50,26 @@ namespace FullTimeAPI.Controllers
         /// <param name="divisionId">The ID of the division to retrieve results for.</param>
         /// <param name="season">The season to retrieve results for.</param>
         /// <param name="teamName">Optional: The team name (or part of) to filter results (default is an empty string).</param>
+        /// <param name="leagueId">Optional: Full-Time league ID (the "league" URL parameter), e.g. 3326454.</param>
+        /// <param name="fixtureGroupKey">Optional: Full-Time selectedFixtureGroupKey, e.g. 1_944844817.</param>
         /// <returns>A list of results matching the division/season/team.</returns>
         /// <response code="200">Returns the list of results</response>
         /// <response code="500">If an error occurs</response>
         [HttpGet("{divisionId}/season/{season}")]
-        public async Task<IActionResult> GetResultsBySeason(string divisionId, string season, [FromQuery] string teamName = "")
+        public async Task<IActionResult> GetResultsBySeason(
+            string divisionId,
+            string season,
+            [FromQuery] string teamName = "",
+            [FromQuery] string? leagueId = null,
+            [FromQuery] string? fixtureGroupKey = null)
         {
-            var results = await _resultsService.GetResultsByLeague(divisionId, season, teamName);
+            var results = await _resultsService.GetResults(new FullTimeQuery
+            {
+                DivisionId = divisionId,
+                LeagueId = leagueId,
+                Season = season,
+                FixtureGroupKey = fixtureGroupKey
+            }, teamName);
             return Ok(results);
         }
 

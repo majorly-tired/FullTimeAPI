@@ -67,6 +67,14 @@ All endpoints are `GET` and return JSON. Full interactive documentation is avail
 | `/api/Results/{divisionId}/season/{season}?teamName={name}` | Results for a specific season |
 | `/api/Results/{divisionId}/form?teamName={name}` | A team's last 5 results — form guide (`W`, `D`, `L`, `P`) |
 
+Fixtures and results include every competition the division's page lists: league (`L`), cup (`Cup`), county cup (`CC`) and so on. Each item has a `type` field with that code, and `competition` holds the full competition name (results also keep `division` with the same value). The fixtures and results endpoints also take these optional query parameters, passed straight through to Full-Time:
+
+| Parameter | Full-Time parameter | Example |
+|---|---|---|
+| `leagueId` | `league` | `3326454` |
+| `season` | `selectedSeason` (on the `/season/{season}` routes the path value is used) | `503728397` |
+| `fixtureGroupKey` | `selectedFixtureGroupKey` | `1_944844817` |
+
 ### League Tables
 
 | Endpoint | Description |

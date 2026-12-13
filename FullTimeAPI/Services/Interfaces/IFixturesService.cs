@@ -6,5 +6,6 @@ namespace FullTimeAPI.Services.Interfaces
     {
         Task<List<Fixture>> GetFixturesByDivision(string divionId, string specificTeamName = "");
         Task<List<Fixture>> GetFixturesByDivision(string divionId, string selectedSeason, string specificTeamName = "");
+        Task<List<Fixture>> GetFixtures(FullTimeQuery query, string specificTeamName = "");
     }
 }

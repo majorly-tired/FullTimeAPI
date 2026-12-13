@@ -21,62 +21,39 @@ namespace FullTimeAPI.Services
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         }
 
-        public async Task<List<Result>> GetResultsByLeague(string divisionId, string specificTeamName = "")
-        {
-            if (string.IsNullOrWhiteSpace(divisionId))
-                throw new ArgumentException("League ID cannot be empty", nameof(divisionId));
+        public Task<List<Result>> GetResultsByLeague(string divisionId, string specificTeamName = "") =>
+            GetResults(new FullTimeQuery { DivisionId = divisionId }, specificTeamName);
 
-            string cacheKey = $"Results-{divisionId}-{specificTeamName}";
+        public Task<List<Result>> GetResultsByLeague(string divisionId, string selectedSeason, string specificTeamName = "") =>
+            GetResults(new FullTimeQuery { DivisionId = divisionId, Season = selectedSeason }, specificTeamName);
+
+        public async Task<List<Result>> GetResults(FullTimeQuery query, string specificTeamName = "")
+        {
+            if (string.IsNullOrWhiteSpace(query?.DivisionId))
+                throw new ArgumentException("League ID cannot be empty", nameof(query));
+
+            specificTeamName ??= string.Empty;
+            string cacheKey = query.CacheKey("Results", specificTeamName);
 
             if (_memoryCache.TryGetValue(cacheKey, out List<Result> cachedList) && cachedList?.Any() == true)
             {
-                _logger.LogInformation("Retrieved results from cache for league {LeagueId}", divisionId);
+                _logger.LogInformation("Retrieved results from cache for {Query}", query.Describe());
                 return cachedList;
             }
 
             try
             {
-                var results = await FetchAndParseResults(divisionId);
-                var filteredFixtures = FilterByTeam(results, specificTeamName);
+                var results = await FetchAndParseResults(query);
+                var filteredResults = FilterByTeam(results, specificTeamName);
 
-                if (filteredFixtures.Any())
-                    _memoryCache.Set(cacheKey, filteredFixtures, DateTimeOffset.Now.Add(_cacheDuration));
+                if (filteredResults.Any())
+                    _memoryCache.Set(cacheKey, filteredResults, DateTimeOffset.Now.Add(_cacheDuration));
 
-                return filteredFixtures;
+                return filteredResults;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error fetching results for league {divisionId}", divisionId);
-                throw;
-            }
-        }
-
-        public async Task<List<Result>> GetResultsByLeague(string divisionId, string selectedSeason, string specificTeamName = "")
-        {
-            if (string.IsNullOrWhiteSpace(divisionId))
-                throw new ArgumentException("League ID cannot be empty", nameof(divisionId));
-
-            string cacheKey = $"Results-{divisionId}-{selectedSeason}-{specificTeamName}";
-
-            if (_memoryCache.TryGetValue(cacheKey, out List<Result> cachedList) && cachedList?.Any() == true)
-            {
-                _logger.LogInformation("Retrieved results from cache for league {LeagueId} and season {Season}", divisionId, selectedSeason);
-                return cachedList;
-            }
-
-            try
-            {
-                var results = await FetchAndParseResults(divisionId, selectedSeason);
-                var filteredFixtures = FilterByTeam(results, specificTeamName);
-
-                if (filteredFixtures.Any())
-                    _memoryCache.Set(cacheKey, filteredFixtures, DateTimeOffset.Now.Add(_cacheDuration));
-
-                return filteredFixtures;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error fetching results for league {divisionId} and season {Season}", divisionId, selectedSeason);
+                _logger.LogError(ex, "Error fetching results for {Query}", query.Describe());
                 throw;
             }
         }
@@ -177,58 +154,52 @@ namespace FullTimeAPI.Services
             }
         }
 
-        private async Task<List<Result>> FetchAndParseResults(string divisionId)
+        private async Task<List<Result>> FetchAndParseResults(FullTimeQuery query)
         {
-            var url = $"{BaseUrl}?selectedDivision={Uri.EscapeDataString(divisionId)}&selectedRelatedFixtureOption=1&itemsPerPage={MaxItemsPerPage}";
+            var url = query.BuildUrl(BaseUrl, MaxItemsPerPage);
+            var context = $"results ({query.Describe()})";
             var result = await _pageFetcher.GetHtmlAsync(url);
-            EnsureSuccessOrLog(result, $"results (division {divisionId})");
+            EnsureSuccessOrLog(result, context);
 
-            var content = result.Content;
             var document = new HtmlDocument();
-            document.LoadHtml(content);
+            document.LoadHtml(result.Content);
 
             var resultsNode = document.GetElementbyId("results-list");
             if (resultsNode == null)
             {
-                LogMissingNode($"results-list (division {divisionId})", result);
+                LogMissingNode($"results-list ({context})", result);
                 return new List<Result>();
             }
 
-            var resultNodes = resultsNode.SelectNodes("div/div[3]/div/div[2]/div");
-            if (resultNodes == null)
+            // The old fixed path (div/div[3]/div/div[2]/div) is kept so league rows parse exactly
+            // as before. As a safety net for rows laid out elsewhere in the list (whatever their
+            // competition: L, Cup, CC, ...), each score cell is also walked up to the nearest
+            // element that also holds the date cell. Where both find the same match, the outer
+            // node wins, because the type and date cells sit in the outer row.
+            var candidates = new List<HtmlNode>();
+            void AddRows(IEnumerable<HtmlNode>? nodes)
             {
-                LogMissingNode($"results-list rows (division {divisionId})", result);
-                return new List<Result>();
+                if (nodes != null) candidates.AddRange(nodes.Where(n => n != null));
             }
 
-            return resultNodes.Select(ParseResultRow).Where(result => result != null).ToList();
-        }
+            AddRows(resultsNode.SelectNodes("div/div[3]/div/div[2]/div"));
+            AddRows(resultsNode.SelectNodes(".//div[contains(@class, 'score-col')]")?
+                .Select(score => score.SelectSingleNode("ancestor::div[.//div[contains(@class, 'datetime-col')]][1]")));
 
-        private async Task<List<Result>> FetchAndParseResults(string divisionId, string selectedSeason)
-        {
-            var url = $"{BaseUrl}?selectedDivision={Uri.EscapeDataString(divisionId)}&selectedRelatedFixtureOption=1&itemsPerPage={MaxItemsPerPage}&selectedSeason={Uri.EscapeDataString(selectedSeason)}";
-            var result = await _pageFetcher.GetHtmlAsync(url);
-            EnsureSuccessOrLog(result, $"results (division {divisionId}, season {selectedSeason})");
+            var distinct = candidates.Distinct().ToList();
+            var rowNodes = distinct
+                .Where(n => !n.Ancestors().Any(a => distinct.Contains(a)))
+                .Where(n => n != resultsNode && n.SelectNodes(".//div[contains(@class, 'score-col')]")?.Count == 1)
+                .OrderBy(n => n.StreamPosition)
+                .ToList();
 
-            var content = result.Content;
-            var document = new HtmlDocument();
-            document.LoadHtml(content);
-
-            var resultsNode = document.GetElementbyId("results-list");
-            if (resultsNode == null)
+            if (rowNodes.Count == 0)
             {
-                LogMissingNode($"results-list (division {divisionId}, season {selectedSeason})", result);
+                LogMissingNode($"results-list rows ({context})", result);
                 return new List<Result>();
             }
 
-            var resultNodes = resultsNode.SelectNodes("div/div[3]/div/div[2]/div");
-            if (resultNodes == null)
-            {
-                LogMissingNode($"results-list rows (division {divisionId}, season {selectedSeason})", result);
-                return new List<Result>();
-            }
-
-            return resultNodes.Select(ParseResultRow).Where(result => result != null).ToList();
+            return rowNodes.Select(ParseResultRow).Where(r => r != null && (r.HomeTeam.Length > 0 || r.AwayTeam.Length > 0)).ToList();
         }
 
         // After the fetcher's retry policy has given up, a non-success response (403, 5xx, a
@@ -271,7 +242,8 @@ namespace FullTimeAPI.Services
                 var homeTeam = Helpers.NormalizeText(item.SelectSingleNode(".//div[@class='home-team-col flex middle right']")?.InnerText ?? string.Empty);
                 var awayTeam = Helpers.NormalizeText(item.SelectSingleNode(".//div[@class='road-team-col flex middle left']")?.InnerText ?? string.Empty);
                 var rawScore = Helpers.NormalizeText(item.SelectSingleNode(".//div[@class='score-col']")?.InnerText ?? string.Empty);
-                var division = Helpers.NormalizeText(item.SelectSingleNode(".//div[@class='fg-col']")?.InnerText ?? string.Empty);
+                var division = Helpers.FullText(item.SelectSingleNode(".//div[contains(@class, 'fg-col')]"));
+                var type = Helpers.RowType(item, "div");
 
                 var scoreForSplitting = rawScore;
                 var parenIndex = rawScore.IndexOf('(');
@@ -291,7 +263,9 @@ namespace FullTimeAPI.Services
                     Score = rawScore,
                     HomeScore = homeScore,
                     AwayScore = awayScore,
-                    Division = division
+                    Division = division,
+                    Competition = division,
+                    Type = type
                 };
             }
             catch (Exception ex)
