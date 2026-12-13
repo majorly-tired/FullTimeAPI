@@ -75,6 +75,33 @@ Fixtures and results include every competition the division's page lists: league
 | `season` | `selectedSeason` (on the `/season/{season}` routes the path value is used) | `503728397` |
 | `fixtureGroupKey` | `selectedFixtureGroupKey` | `1_944844817` |
 
+### Scheduled snapshot
+
+A background service refreshes fixtures and results, Cup and County Cup rows included, for a fixed list of divisions on a schedule. It fetches one division at a time through the shared browser, with a pause between page loads and retries for each division. The snapshot is kept in memory and saved to a JSON file. At startup the file is loaded, and a refresh runs if the snapshot is older than 6 hours or a configured division is missing.
+
+| Endpoint | Description |
+|---|---|
+| `GET /api/Snapshot` | The latest snapshot, served from memory: `{ updated, divisions: { "<id>": { name, fixtures[], results[], refreshedAt, error? } } }` |
+| `GET /api/Snapshot/status` | Last run time, duration and per-division errors, whether a run is in progress, and the next scheduled run |
+| `POST /api/Snapshot/refresh` | Starts a run now (202). Needs `X-Api-Key: <SNAPSHOT_KEY>` or `Authorization: Bearer <SNAPSHOT_KEY>`; 409 if a run is already in progress |
+
+If a division fails, it keeps its previous data and gets an `error`; the other divisions still update.
+
+Settings come from environment variables, or from a `Snapshot` section in appsettings (`Snapshot:Divisions`, `Snapshot:Schedule`, ...):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SNAPSHOT_DIVISIONS` | *(empty: snapshots off)* | Comma-separated division IDs |
+| `SNAPSHOT_SCHEDULE` | `0 7 * * *; 0,30 11-18 * * 0` | Cron expressions separated by `;`. The default is daily at 07:00, plus Sundays every 30 minutes from 11:00 to 18:30 |
+| `SNAPSHOT_TIMEZONE` | `Europe/London` | Time zone for the schedule (follows GMT/BST) |
+| `SNAPSHOT_KEY` | *(unset: refresh disabled)* | API key for `POST /api/Snapshot/refresh` |
+| `SNAPSHOT_FILE` | `data/snapshot.json` (next to the app) | Snapshot file; a `-status.json` file sits next to it |
+| `SNAPSHOT_REQUEST_DELAY_SECONDS` | `3` | Pause between page loads |
+| `SNAPSHOT_ATTEMPTS` | `3` | Attempts for each page before the division counts as failed |
+| `SNAPSHOT_MAX_AGE_HOURS` | `6` | Refresh at startup if the saved snapshot is older than this |
+
+On a host with an ephemeral disk (such as Railway without a volume), point `SNAPSHOT_FILE` at a mounted volume so the snapshot survives redeploys.
+
 ### League Tables
 
 | Endpoint | Description |

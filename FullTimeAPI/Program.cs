@@ -1,5 +1,6 @@
-using FullTimeAPI.Services;
+﻿using FullTimeAPI.Services;
 using FullTimeAPI.Services.Interfaces;
+using FullTimeAPI.Services.Snapshots;
 using FullTimeAPI.Middleware;
 using Microsoft.OpenApi.Models;
 using AspNetCoreRateLimit;
@@ -57,6 +58,16 @@ builder.Services.AddScoped<IResultsService, ResultsService>();
 builder.Services.AddScoped<ILeagueService, LeagueService>();
 builder.Services.AddScoped<ISearchService, SearchService>();
 builder.Services.AddScoped<IPlayerService, PlayerService>();
+
+// Scheduled snapshot of fixtures/results for SNAPSHOT_DIVISIONS (see SnapshotOptions). The
+// scheduler is registered as a singleton too, so the status endpoint can read its next run.
+builder.Services.AddSingleton(sp => SnapshotOptions.FromConfiguration(
+    sp.GetRequiredService<IConfiguration>(),
+    sp.GetRequiredService<ILoggerFactory>().CreateLogger<SnapshotOptions>()));
+builder.Services.AddSingleton<SnapshotStore>();
+builder.Services.AddSingleton<SnapshotRunner>();
+builder.Services.AddSingleton<SnapshotScheduler>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<SnapshotScheduler>());
 
 builder.Services.AddLogging();
 

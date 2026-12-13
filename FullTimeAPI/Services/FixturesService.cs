@@ -58,6 +58,17 @@ namespace FullTimeAPI.Services
             }
         }
 
+        /// <summary>
+        /// Fetches straight from Full-Time, skipping the response cache and the team filter.
+        /// The snapshot service uses it so scheduled runs always get fresh data.
+        /// </summary>
+        public Task<List<Fixture>> FetchFixtures(FullTimeQuery query)
+        {
+            if (string.IsNullOrWhiteSpace(query?.DivisionId))
+                throw new ArgumentException("Division ID cannot be empty", nameof(query));
+            return FetchAndParseFixtures(query);
+        }
+
         private async Task<List<Fixture>> FetchAndParseFixtures(FullTimeQuery query)
         {
             var url = query.BuildUrl(BaseUrl, MaxItemsPerPage);

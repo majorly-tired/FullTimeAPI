@@ -9,6 +9,7 @@
 		<NoWarn>1591</NoWarn>
 	</PropertyGroup>
 	<ItemGroup>
+		<PackageReference Include="Cronos" Version="0.13.0" />
 		<PackageReference Include="HtmlAgilityPack" Version="1.11.72" />
 		<PackageReference Include="Microsoft.Playwright" Version="1.62.0" />
 		<PackageReference Include="Swashbuckle.AspNetCore" Version="7.2.0" />
