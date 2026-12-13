@@ -1,4 +1,4 @@
-using FullTimeAPI.Models;
+﻿using FullTimeAPI.Models;
 using FullTimeAPI.Services.Interfaces;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Playwright;
@@ -64,6 +64,17 @@ namespace FullTimeAPI.Services
         // cookie-consent banner on the apex domain in a separate tab, THEN RELOAD (not re-navigate)
         // the tab that already attempted the blocked URL once. See AcceptCookiesOnApexAsync.
         private const string ApexUrl = "https://fulltime.thefa.com";
+
+        // Cloudflare's JS challenge page ("Just a moment...") clears itself by reloading the
+        // page once the browser passes - there's no cookie banner on it to click. Give it this
+        // long on the same tab before falling back to the cookie workaround.
+        private static readonly TimeSpan ChallengeWait = TimeSpan.FromSeconds(15);
+        // Only used once the real apex page has loaded, where the banner shows up quickly if at all.
+        private const float CookieBannerTimeoutMs = 3000;
+        // A failed workaround doesn't retire the session straight away: later requests in a warmed
+        // session usually pass in under a second, so the retry policy gets one more attempt in the
+        // same session first. Only this many failures in a row retire it.
+        private const int FailedWorkaroundsBeforeRetire = 2;
 
         public PlaywrightPageFetcher(ILogger<PlaywrightPageFetcher> logger, IConfiguration configuration)
         {
@@ -218,6 +229,7 @@ namespace FullTimeAPI.Services
                 var traffic = new TrafficCounter(_logTraffic);
                 var stopwatch = System.Diagnostics.Stopwatch.StartNew();
                 page = await NewScrapingPageAsync(shared.Context, traffic);
+                var navigations = new NavigationTracker(page);
 
                 var requestedPath = new Uri(url).AbsolutePath.TrimEnd('/');
                 var isApexHomePage = requestedPath.Equals("/home/index", StringComparison.OrdinalIgnoreCase);
@@ -232,22 +244,10 @@ namespace FullTimeAPI.Services
                     });
 
                     if (!isApexHomePage && response != null && response.Status == 403)
-                    {
-                        _logger.LogInformation("Got 403 for {Url} - retrying via cookie-accept+reload workaround", url);
-                        traffic.UsedCookieWorkaround = await EnsureCookiesAcceptedAsync(shared, traffic, blockedAtUtc: DateTime.UtcNow);
+                        response = await RecoverFromBlockAsync(page, navigations, shared, traffic, url, response);
 
-                        response = await page.ReloadAsync(new PageReloadOptions
-                        {
-                            WaitUntil = WaitUntilState.DOMContentLoaded,
-                            Timeout = 30000
-                        });
-
-                        // Still blocked after the workaround: the shared session itself may have
-                        // gone bad. Retire it so the retry policy's next attempt starts from a
-                        // completely fresh session, which is what every fetch used to get.
-                        if (response != null && response.Status == 403)
-                            await RetireSessionAsync(shared, "still 403 after cookie workaround");
-                    }
+                    if (response != null && response.Status is >= 200 and < 300)
+                        Interlocked.Exchange(ref shared.FailedWorkarounds, 0);
                 }
                 catch (PlaywrightException ex)
                 {
@@ -420,6 +420,97 @@ namespace FullTimeAPI.Services
                 await CloseSessionQuietlyAsync(shared);
         }
 
+        // Handles a 403 on the target page. Returns the response to use from here on.
+        //  1. Cloudflare challenge ("Just a moment..."): wait on the same tab for it to clear.
+        //  2. Still blocked: the cookie-accept+reload workaround (see AcceptCookiesOnApexAsync).
+        //  3. Still blocked after that: count a failed workaround on the session, and retire it
+        //     only once that happens FailedWorkaroundsBeforeRetire times in a row, so the retry
+        //     policy's next attempt first gets another go in the same, already-warmed session.
+        private async Task<IResponse?> RecoverFromBlockAsync(
+            IPage page, NavigationTracker navigations, BrowserSession shared, TrafficCounter traffic, string url, IResponse response)
+        {
+            if (await IsChallengePageAsync(page))
+            {
+                _logger.LogInformation("Cloudflare challenge on {Url} - waiting up to {Seconds}s for it to clear", url, ChallengeWait.TotalSeconds);
+                var cleared = await WaitForChallengeToClearAsync(page, navigations, response);
+                if (cleared != null && cleared.Status != 403)
+                {
+                    _logger.LogInformation("Cloudflare challenge cleared for {Url} (status {Status})", url, cleared.Status);
+                    return cleared;
+                }
+                response = cleared ?? response;
+            }
+
+            _logger.LogInformation("Got 403 for {Url} - retrying via cookie-accept+reload workaround", url);
+            traffic.UsedCookieWorkaround = await EnsureCookiesAcceptedAsync(shared, traffic, blockedAtUtc: DateTime.UtcNow);
+
+            var reloaded = await page.ReloadAsync(new PageReloadOptions
+            {
+                WaitUntil = WaitUntilState.DOMContentLoaded,
+                Timeout = 30000
+            });
+            if (reloaded != null && reloaded.Status == 403 && await IsChallengePageAsync(page))
+                reloaded = await WaitForChallengeToClearAsync(page, navigations, reloaded) ?? reloaded;
+
+            if (reloaded != null && reloaded.Status == 403)
+            {
+                var failures = Interlocked.Increment(ref shared.FailedWorkarounds);
+                if (failures >= FailedWorkaroundsBeforeRetire)
+                    await RetireSessionAsync(shared, $"still 403 after the workaround {failures} times in a row");
+                else
+                    _logger.LogInformation("Still 403 after the workaround for {Url}; keeping the session for one more attempt", url);
+            }
+
+            return reloaded ?? response;
+        }
+
+        private static async Task<bool> IsChallengePageAsync(IPage page)
+        {
+            try
+            {
+                var title = await page.TitleAsync();
+                return title.Contains("Just a moment", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (PlaywrightException)
+            {
+                // Mid-navigation: the challenge is already reloading the page.
+                return false;
+            }
+        }
+
+        // Polls the same tab until the challenge has gone: the title is no longer "Just a
+        // moment..." and the page has navigated (Cloudflare reloads it once the check passes).
+        // Returns the newest main-frame navigation response, or null if it never cleared.
+        private async Task<IResponse?> WaitForChallengeToClearAsync(IPage page, NavigationTracker navigations, IResponse blocked)
+        {
+            var deadline = DateTime.UtcNow + ChallengeWait;
+            while (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(250);
+                var latest = navigations.Latest;
+                if (latest == null || ReferenceEquals(latest, blocked))
+                    continue;
+                if (latest.Status == 403 || await IsChallengePageAsync(page))
+                    continue;
+
+                try
+                {
+                    await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded, new PageWaitForLoadStateOptions
+                    {
+                        Timeout = (float)Math.Max(1000, (deadline - DateTime.UtcNow).TotalMilliseconds)
+                    });
+                }
+                catch (PlaywrightException)
+                {
+                    // Load state timed out; the content we have is still the real page.
+                }
+                return navigations.Latest ?? latest;
+            }
+
+            _logger.LogInformation("Cloudflare challenge did not clear within {Seconds}s", ChallengeWait.TotalSeconds);
+            return null;
+        }
+
         // Several fetches can hit the 403 at the same moment (e.g. a burst after the context was
         // recycled). Only the first needs to visit the apex page; the rest wait for it and then
         // just reload, since the cookies it sets are shared through the context.
@@ -454,15 +545,31 @@ namespace FullTimeAPI.Services
                 // DOMContentLoaded rather than NetworkIdle: NetworkIdle waited for every tracker
                 // and embed on the home page to finish. The click below already waits for the
                 // consent button itself to appear, which is the only thing that matters here.
-                await apexPage.GotoAsync(ApexUrl, new PageGotoOptions
+                var navigations = new NavigationTracker(apexPage);
+                var response = await apexPage.GotoAsync(ApexUrl, new PageGotoOptions
                 {
                     WaitUntil = WaitUntilState.DOMContentLoaded,
                     Timeout = 30000
                 });
 
+                // The apex page can get the challenge too. The consent banner only exists on the
+                // real page, so wait for the challenge to clear rather than for the button.
+                if (await IsChallengePageAsync(apexPage))
+                {
+                    _logger.LogInformation("Cloudflare challenge on the apex page - waiting up to {Seconds}s for it to clear", ChallengeWait.TotalSeconds);
+                    response = await WaitForChallengeToClearAsync(apexPage, navigations, response!);
+                    if (response == null)
+                    {
+                        _logger.LogWarning("Skipping the cookie banner: the apex page is still on the Cloudflare challenge");
+                        return;
+                    }
+                }
+
+                // Real page loaded. A short timeout: if the banner is going to appear it does so
+                // quickly, and it isn't shown at all once consent is already stored.
                 await apexPage.Locator("#onetrust-accept-btn-handler").ClickAsync(new LocatorClickOptions
                 {
-                    Timeout = 15000
+                    Timeout = CookieBannerTimeoutMs
                 });
             }
             catch (Exception ex)
@@ -540,10 +647,31 @@ namespace FullTimeAPI.Services
             public IBrowserContext Context { get; }
             public DateTime CreatedUtc { get; } = DateTime.UtcNow;
             public DateTime CookiesAcceptedUtc { get; set; } = DateTime.MinValue;
+            // Workarounds that failed in a row in this session; reset by any successful fetch.
+            // A field so it can be updated with Interlocked.
+            public int FailedWorkarounds;
             // Guarded by _sessionLock.
             public int Users { get; set; }
             public bool Retired { get; set; }
             public bool Closed { get; set; }
+        }
+
+        // Remembers the newest main-frame navigation response, so the challenge wait can tell
+        // when Cloudflare has reloaded the page and with what status.
+        private sealed class NavigationTracker
+        {
+            private IResponse? _latest;
+
+            public NavigationTracker(IPage page)
+            {
+                page.Response += (_, response) =>
+                {
+                    if (response.Request.IsNavigationRequest && response.Frame == page.MainFrame)
+                        Volatile.Write(ref _latest, response);
+                };
+            }
+
+            public IResponse? Latest => Volatile.Read(ref _latest);
         }
 
         // Per-fetch tally of what the browser actually downloaded, logged once the fetch is done,

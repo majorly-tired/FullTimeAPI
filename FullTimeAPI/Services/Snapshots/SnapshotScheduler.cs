@@ -69,8 +69,17 @@ namespace FullTimeAPI.Services.Snapshots
                             continue;
                     }
 
-                    if (!await _runner.RunAsync("schedule", stoppingToken))
-                        _logger.LogInformation("Skipped a scheduled snapshot run: one is already in progress");
+                    // Never overlap runs: if one is still going (a manual refresh, or a slow run),
+                    // this occurrence is skipped rather than queued. RunAsync's lock enforces the
+                    // same thing if a run starts between this check and the call.
+                    if (_runner.IsRunning || !await _runner.RunAsync("schedule", stoppingToken))
+                    {
+                        var current = _runner.CurrentRun;
+                        _runner.RecordSkipped(NextRun.Value);
+                        _logger.LogInformation(
+                            "Skipped the scheduled snapshot run due at {Due}: a {Trigger} run started at {Started} is still in progress",
+                            NextRun.Value, current?.Trigger ?? "previous", current?.StartedAt);
+                    }
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

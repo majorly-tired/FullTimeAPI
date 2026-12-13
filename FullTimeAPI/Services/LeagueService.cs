@@ -241,19 +241,29 @@ namespace FullTimeAPI.Services
                 nodeName, result.StatusCode, result.FinalUrl, content.Length, snippet);
         }
 
+        // Full-Time shows '-' (or leaves the cell blank) instead of a number for some leagues,
+        // e.g. where results are hidden. That's null, not a parse failure. '*' marks adjusted points.
+        private static int? ParseCell(HtmlNode item, string xpath)
+        {
+            var text = Helpers.NormalizeText(item.SelectSingleNode(xpath)?.InnerText ?? string.Empty).Replace("*", "").Trim();
+            if (text.Length == 0 || text.All(c => c is '-' or '\u2013' or '\u2014'))
+                return null;
+            return int.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign,
+                System.Globalization.CultureInfo.InvariantCulture, out var value) ? value : null;
+        }
+
         private LeagueTable ParseLeagueRow(HtmlNode item)
         {
             try
             {
-                var position = int.Parse(Helpers.NormalizeText(item.SelectSingleNode("td[1]")?.InnerText ?? string.Empty));
+                var position = ParseCell(item, "td[1]");
                 var teamName = Helpers.NormalizeText(item.SelectSingleNode("td[2]/a")?.InnerText ?? string.Empty);
-                var gamesPlayed = int.Parse(Helpers.NormalizeText(item.SelectSingleNode("td[3]")?.InnerText ?? string.Empty));
-                var wins = int.Parse(Helpers.NormalizeText(item.SelectSingleNode("td[4]")?.InnerText ?? string.Empty));
-                var draws = int.Parse(Helpers.NormalizeText(item.SelectSingleNode("td[5]")?.InnerText ?? string.Empty));
-                var losses = int.Parse(Helpers.NormalizeText(item.SelectSingleNode("td[6]")?.InnerText ?? string.Empty));
-                var gd = int.Parse(Helpers.NormalizeText(item.SelectSingleNode("td[7]")?.InnerText ?? string.Empty));
-                var pointsString = Helpers.NormalizeText(item.SelectSingleNode("td[8]")?.InnerText ?? string.Empty).Replace("*", "");
-                var points = int.Parse(pointsString);
+                var gamesPlayed = ParseCell(item, "td[3]");
+                var wins = ParseCell(item, "td[4]");
+                var draws = ParseCell(item, "td[5]");
+                var losses = ParseCell(item, "td[6]");
+                var gd = ParseCell(item, "td[7]");
+                var points = ParseCell(item, "td[8]");
 
                 return new LeagueTable
                 {

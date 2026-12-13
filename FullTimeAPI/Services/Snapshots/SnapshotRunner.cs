@@ -32,6 +32,16 @@ namespace FullTimeAPI.Services.Snapshots
         public bool IsRunning => _runLock.CurrentCount == 0;
         public SnapshotRunInfo? CurrentRun => _currentRun;
 
+        /// <summary>When a scheduled run was last skipped because another run was in progress.</summary>
+        public DateTimeOffset? LastSkippedScheduledRun { get; private set; }
+        public int SkippedScheduledRuns { get; private set; }
+
+        public void RecordSkipped(DateTimeOffset due)
+        {
+            LastSkippedScheduledRun = due;
+            SkippedScheduledRuns++;
+        }
+
         /// <summary>
         /// Starts a run in the background. Returns false, without starting one, when a run is
         /// already in progress.
@@ -87,7 +97,6 @@ namespace FullTimeAPI.Services.Snapshots
                 using var scope = _scopeFactory.CreateScope();
                 var fixturesService = scope.ServiceProvider.GetRequiredService<IFixturesService>();
                 var resultsService = scope.ServiceProvider.GetRequiredService<IResultsService>();
-                var leagueService = scope.ServiceProvider.GetRequiredService<ILeagueService>();
 
                 var first = true;
                 foreach (var divisionId in _options.Divisions)
@@ -101,7 +110,7 @@ namespace FullTimeAPI.Services.Snapshots
                     try
                     {
                         next.Divisions[divisionId] = await RefreshDivisionAsync(
-                            divisionId, old, fixturesService, resultsService, leagueService, stoppingToken);
+                            divisionId, old, fixturesService, resultsService, stoppingToken);
                         run.DivisionsSucceeded++;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
@@ -147,7 +156,6 @@ namespace FullTimeAPI.Services.Snapshots
             DivisionSnapshot? old,
             IFixturesService fixturesService,
             IResultsService resultsService,
-            ILeagueService leagueService,
             CancellationToken token)
         {
             // Same URLs as the Fixtures/Results endpoints, so Cup and County Cup rows and the
@@ -163,23 +171,11 @@ namespace FullTimeAPI.Services.Snapshots
             if (fixtures.Count == 0 && results.Count == 0 && (old?.Fixtures.Count > 0 || old?.Results.Count > 0))
                 throw new InvalidOperationException("Full-Time returned no fixtures and no results; kept previous data");
 
-            // The division name comes from the league table page. That's an extra page load, so it
-            // is only fetched once and then carried forward; failing to get it isn't fatal.
+            // The name is carried forward from the previous snapshot. There's no table.html fetch:
+            // the app calculates tables itself, and some leagues' tables don't parse ('-' cells).
             var name = old?.Name ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                try
-                {
-                    await Task.Delay(_options.RequestDelay, token);
-                    name = (await leagueService.GetLeagueStandings(divisionId))?.DivisionName ?? string.Empty;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogWarning(ex, "Could not get the name of division {DivisionId}", divisionId);
-                }
-            }
 
-            // Fallback: the most common competition among the division's league ("L") rows.
+            // Otherwise: the most common competition among the division's league ("L") rows.
             if (string.IsNullOrWhiteSpace(name))
                 name = results.Where(r => r.Type == "L").Select(r => r.Competition)
                     .Concat(fixtures.Where(f => f.Type == "L").Select(f => f.Competition))

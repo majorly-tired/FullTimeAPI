@@ -40,6 +40,9 @@ namespace FullTimeAPI.Models
         public SnapshotRunInfo? LastRun { get; set; }
         public DateTimeOffset? SnapshotUpdated { get; set; }
         public DateTimeOffset? NextScheduledRun { get; set; }
+        /// <summary>Scheduled runs skipped because another run was still in progress (since startup).</summary>
+        public int SkippedScheduledRuns { get; set; }
+        public DateTimeOffset? LastSkippedScheduledRun { get; set; }
         public List<string> Divisions { get; set; } = new();
         public List<string> Schedule { get; set; } = new();
         public string TimeZone { get; set; } = string.Empty;

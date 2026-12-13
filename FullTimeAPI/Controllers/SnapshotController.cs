@@ -95,6 +95,8 @@ namespace FullTimeAPI.Controllers
             LastRun = _store.LastRun,
             SnapshotUpdated = _store.Current.Updated,
             NextScheduledRun = _options.Divisions.Count > 0 ? _scheduler.NextRun ?? _options.NextOccurrence(DateTimeOffset.UtcNow) : null,
+            SkippedScheduledRuns = _runner.SkippedScheduledRuns,
+            LastSkippedScheduledRun = _runner.LastSkippedScheduledRun,
             Divisions = _options.Divisions,
             Schedule = _options.ScheduleText,
             TimeZone = _options.TimeZone.Id,
